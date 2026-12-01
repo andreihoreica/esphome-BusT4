@@ -80,11 +80,48 @@ void BusT4Cover::loop() {
     }
   }
 
+  // Siguranta: daca eliberarea tastei nu ajunge, senzorul telecomenzii revine dupa 3 s
+  if (remote_pressed_sensor_ != nullptr && remote_pressed_sensor_->state &&
+      millis() - remote_press_time_ > 3000) {
+    remote_pressed_sensor_->publish_state(false);
+  }
+
+  // Siguranta: un eveniment 0x88 fara pereche (eliberare pierduta) se stinge dupa 20 s
+  if (photo_event_active_ && photo_pulse_until_ != 0 && (int32_t) (millis() - photo_pulse_until_) >= 0) {
+    photo_event_active_ = false;
+    photo_pulse_until_ = 0;
+    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(photo_idle_obstructed_);
+  }
+  if (photo_event_active_ && millis() - photo_event_time_ > 20000) {
+    photo_event_active_ = false;
+    ESP_LOGW(TAG, "Photocell event timed out without clear (20 s), resetting");
+    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(photo_idle_obstructed_);
+  }
+
+  // Travel overrun watchdog: daca mesajul de sfarsit de cursa s-a pierdut, cover-ul ramane
+  // "opening"/"closing" la nesfarsit si nu se mai citeste nimic (Robus nu e interogat in miscare).
+  // Dupa durata estimata + 3 s motorul sigur s-a oprit, deci cerem starea reala (la 3 s).
+  bool travel_overrun = false;
+  if (init_ok_ && movement_start_time_ > 0 && current_operation != cover::COVER_OPERATION_IDLE) {
+    uint32_t expected = current_operation == cover::COVER_OPERATION_OPENING ? open_duration_ : close_duration_;
+    if (now - movement_start_time_ > expected + 3000) {
+      travel_overrun = true;
+      if (now - last_overrun_check_ >= 3000) {
+        last_overrun_check_ = now;
+        ESP_LOGW(TAG, "Travel time exceeded (%u ms) without end-of-travel message; requesting status",
+                 (unsigned) (now - movement_start_time_));
+        request_status_confirmation();
+      }
+    }
+  }
+
   // Periodic I/O polling (photocell) - only if a photocell sensor is configured
   if (init_ok_ && (photocell_sensor_ != nullptr || io_raw_sensor_ != nullptr)) {
-    bool moving = current_operation != cover::COVER_OPERATION_IDLE;
+    bool moving = current_operation != cover::COVER_OPERATION_IDLE && !travel_overrun;
     bool closed = this->position <= CLOSED_POSITION_THRESHOLD;
-    uint32_t interval = closed ? io_poll_interval_closed_ : io_poll_interval_;
+    // Poarta oprita deschisa: centrala nu anunta fotocelula (0x88), doar bitul 0x08 o arata,
+    // iar o trecere pe jos dureaza sub 1 s -> citim mai des (io_poll_interval_open)
+    uint32_t interval = closed ? io_poll_interval_closed_ : (moving ? io_poll_interval_ : io_poll_interval_open_);
     bool allowed = !moving || io_poll_while_moving_ || !is_robus_;
     if (allowed && (now - last_io_poll_ >= interval)) {
       last_io_poll_ = now;
@@ -267,6 +304,26 @@ void BusT4Cover::on_packet(const T4Packet &packet) {
     return;
   }
 
+  // Telecomanda (receptor OXI): la apasare trimite broadcast DEP 00.FF <- OXI, device 0x0A,
+  // comanda 0x81, date [buton][0x80]; la eliberare [00][00] (verificat 01.12 pe ROBUSR10 + OXILR)
+  if (has_oxi_ && packet.header.from == oxi_address_ && packet.header.protocol == DEP &&
+      packet.size >= 12 && packet.data[7] == 0x0A && packet.data[8] == 0x81) {
+    uint8_t button = packet.data[9];
+    uint8_t extra = packet.data[10];
+    bool pressed = button != 0x00;
+    ESP_LOGI(TAG, "Remote %s (button 0x%02X, data 0x%02X)", pressed ? "PRESSED" : "released", button, extra);
+    if (pressed) {
+      remote_press_time_ = millis();
+      if (remote_button_sensor_ != nullptr) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%02X.%02X", button, extra);
+        remote_button_sensor_->publish_state(buf);
+      }
+    }
+    if (remote_pressed_sensor_ != nullptr) remote_pressed_sensor_->publish_state(pressed);
+    return;
+  }
+
   // During initialization, accept packets from any source (for device discovery)
   // After init, only process packets from our target controller
   if (init_ok_ && packet.header.from != target_address_) {
@@ -310,16 +367,54 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
 
     ESP_LOGD(TAG, "RUN/Command response: status=0x%02X", status);
 
+    // Robus + PHW/IBW (verificat pe 7 treceri, 01.12): centrala trimite 0x88 la interventia
+    // fotocelulei; octetul urmator = contextul miscarii:
+    //   0x0A (in inchidere) = fascicul INTRERUPT, urmat imediat de inversare (0x83);
+    //   0x00 (in deschidere / deschisa) = fascicul ELIBERAT. Trecerile din timpul deschiderii
+    //   apar doar ca 0x00 (fara intrerupere), deci le aratam ca impuls scurt.
+    // Inchiderea (0x84) sau pre-flash-ul (0x85) inseamna ca fasciculul e liber.
+    if (photocell_active_low_ && photocell_sensor_ != nullptr) {
+      if (status == 0x88) {
+        uint8_t ctx = packet.data[DEP_DATA_OFFSET + 1];
+        photo_event_time_ = millis();
+        if (ctx == 0x0A) {
+          photo_event_active_ = true;
+          photo_pulse_until_ = 0;
+          ESP_LOGI(TAG, "Photocell 0x88: INTERRUPTED (during closing)");
+        } else if (photo_event_active_) {
+          photo_event_active_ = false;
+          ESP_LOGI(TAG, "Photocell 0x88: CLEAR");
+        } else {
+          photo_event_active_ = true;
+          photo_pulse_until_ = millis() + 1500;
+          ESP_LOGI(TAG, "Photocell 0x88: passage during opening (pulse)");
+        }
+        photocell_sensor_->publish_state(photo_event_active_ || photo_idle_obstructed_);
+      } else if ((status == 0x84 || status == 0x85) && photo_event_active_) {
+        photo_event_active_ = false;
+        photo_pulse_until_ = 0;
+        ESP_LOGI(TAG, "Photocell: CLEAR (controller status 0x%02X)", status);
+        photocell_sensor_->publish_state(photo_idle_obstructed_);
+      }
+    }
+    if (status == STA_CLOSED) {
+      photo_event_active_ = false;
+      photo_pulse_until_ = 0;
+    }
+
     // Parse operation status
     switch (status) {
       case STA_OPENING:
       case STA_OPENING_ALT:  // Alternate code used by Road 400 and others
         ESP_LOGI(TAG, "Gate opening");
         if (current_operation != cover::COVER_OPERATION_OPENING) {
+          // Inversare (inchidere -> deschidere): cursa nu mai e completa, nu se invata
+          if (learning_close_) cancel_learning();
           movement_start_time_ = millis();
           position_at_start_ = this->position;
-          // Start learning if opening from fully closed
-          if (auto_learn_timing_ && this->position <= CLOSED_POSITION_THRESHOLD) {
+          // Start learning only if opening from a confirmed full close (gate was idle)
+          if (auto_learn_timing_ && current_operation == cover::COVER_OPERATION_IDLE &&
+              this->position <= CLOSED_POSITION_THRESHOLD) {
             start_learning_open();
           }
         }
@@ -330,10 +425,13 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
       case STA_CLOSING_ALT:  // Alternate code used by Road 400 and others
         ESP_LOGI(TAG, "Gate closing");
         if (current_operation != cover::COVER_OPERATION_CLOSING) {
+          // Inversare (deschidere -> inchidere): cursa nu mai e completa, nu se invata
+          if (learning_open_) cancel_learning();
           movement_start_time_ = millis();
           position_at_start_ = this->position;
-          // Start learning if closing from fully open
-          if (auto_learn_timing_ && this->position >= (1.0f - CLOSED_POSITION_THRESHOLD)) {
+          // Start learning only if closing from a confirmed full open (gate was idle)
+          if (auto_learn_timing_ && current_operation == cover::COVER_OPERATION_IDLE &&
+              this->position >= (1.0f - CLOSED_POSITION_THRESHOLD)) {
             start_learning_close();
           }
         }
@@ -683,14 +781,20 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         uint8_t pb = packet.data[DATA_OFFSET + photocell_byte_];
         bool photo = (pb & photocell_mask_) != 0;
         if (photocell_active_low_) {
-          // Robus (verificat 27.11 cu PHW/IBW): octetul 4 = 0x04 deschidere, 0x01 inchidere,
-          // 0x08 = fotocelule alimentate si libere. Cu poarta inchisa (standby) sau in deschidere
-          // bitul lipseste fara sa insemne obstacol, deci starea e valida doar daca poarta nu e
-          // inchisa si nu se deschide.
-          bool valid = this->position > 0.02f &&
-                       this->current_operation != cover::COVER_OPERATION_OPENING &&
-                       (pb & 0x04) == 0;
-          photo = valid && !photo;
+          // Robus + PHW/IBW (27-28.11): octetul 4, bitul 0x08.
+          //  - poarta oprita deschisa: 1 = fascicul liber, 0 = intrerupt (confirmat: 2 treceri,
+          //    fiecare urmata de inchiderea L2 dupa ~2-3 s);
+          //  - in miscare bitul clipeste ~1 Hz fara obstacol (iesire lampa/SCA), deci NU e fotocelula;
+          //  - poarta inchisa: standby, bitul lipseste.
+          // Raportam obstacol doar cu poarta oprita si deschisa (nu inchisa).
+          bool valid = current_operation == cover::COVER_OPERATION_IDLE && this->position > 0.02f;
+          if (!valid) {
+            photo_powered_ = false;
+          } else if (photo) {
+            photo_powered_ = true;
+          }
+          photo_idle_obstructed_ = valid && photo_powered_ && !photo;
+          photo = photo_idle_obstructed_ || photo_event_active_;
         }
         photocell_sensor_->publish_state(photo);
       }
@@ -1099,6 +1203,12 @@ void BusT4Cover::finish_learning_open() {
     ESP_LOGW(TAG, "Learned open duration too long (%.1fs), ignoring", learned_duration / 1000.0f);
     return;
   }
+  if (close_duration_ != 20000 && learned_duration < close_duration_ * 6 / 10) {
+    ESP_LOGW(TAG, "Learned open duration %.1fs is far below close duration %.1fs, ignoring",
+             learned_duration / 1000.0f, close_duration_ / 1000.0f);
+    cancel_learning();
+    return;
+  }
 
   // Check if this differs significantly from current value
   float deviation = std::abs((float)learned_duration - (float)open_duration_) / (float)open_duration_;
@@ -1129,6 +1239,13 @@ void BusT4Cover::finish_learning_close() {
   }
   if (learned_duration > MAX_LEARNED_DURATION) {
     ESP_LOGW(TAG, "Learned close duration too long (%.1fs), ignoring", learned_duration / 1000.0f);
+    return;
+  }
+  // O cursa completa de inchidere nu poate fi mult mai scurta decat deschiderea (aceeasi poarta)
+  if (open_duration_ != 20000 && learned_duration < open_duration_ * 6 / 10) {
+    ESP_LOGW(TAG, "Learned close duration %.1fs is far below open duration %.1fs, ignoring",
+             learned_duration / 1000.0f, open_duration_ / 1000.0f);
+    cancel_learning();
     return;
   }
 
@@ -1186,6 +1303,18 @@ void BusT4Cover::load_learned_durations() {
     if (data.close_duration >= MIN_LEARNED_DURATION && data.close_duration <= MAX_LEARNED_DURATION) {
       close_duration_ = data.close_duration;
       ESP_LOGI(TAG, "Loaded close duration from flash: %.1fs", close_duration_ / 1000.0f);
+    }
+    // Reparatie: o durata invatata gresit (cursa scurtata de o inversare) e mult sub cealalta
+    if (open_duration_ != 20000 && close_duration_ < open_duration_ * 6 / 10) {
+      ESP_LOGW(TAG, "Close duration %.1fs implausible vs open %.1fs, reset to open duration",
+               close_duration_ / 1000.0f, open_duration_ / 1000.0f);
+      close_duration_ = open_duration_;
+      save_learned_durations();
+    } else if (close_duration_ != 20000 && open_duration_ < close_duration_ * 6 / 10) {
+      ESP_LOGW(TAG, "Open duration %.1fs implausible vs close %.1fs, reset to close duration",
+               open_duration_ / 1000.0f, close_duration_ / 1000.0f);
+      open_duration_ = close_duration_;
+      save_learned_durations();
     }
   } else {
     ESP_LOGD(TAG, "No saved timing data found, using defaults");

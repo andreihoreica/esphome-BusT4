@@ -60,6 +60,8 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   void set_photocell_sensor(binary_sensor::BinarySensor *s) { photocell_sensor_ = s; }
   // Raspunsul complet INF_IO (0xD1) ca text hex, publicat la fiecare schimbare (diagnoza)
   void set_io_raw_sensor(text_sensor::TextSensor *s) { io_raw_sensor_ = s; }
+  void set_remote_pressed_sensor(binary_sensor::BinarySensor *s) { remote_pressed_sensor_ = s; }
+  void set_remote_button_sensor(text_sensor::TextSensor *s) { remote_button_sensor_ = s; }
   void set_photocell_byte(uint8_t b) { photocell_byte_ = b; }
   void set_photocell_mask(uint8_t m) { photocell_mask_ = m; }
   // Robus + BlueBUS (ex. PHW prin IBW): bitul e 1 = fascicul liber, si e valid doar cu poarta
@@ -67,6 +69,7 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   void set_photocell_active_low(bool v) { photocell_active_low_ = v; }
   void set_io_poll_interval(uint32_t ms) { io_poll_interval_ = ms; }
   void set_io_poll_interval_closed(uint32_t ms) { io_poll_interval_closed_ = ms; }
+  void set_io_poll_interval_open(uint32_t ms) { io_poll_interval_open_ = ms; }
   void set_io_poll_while_moving(bool v) { io_poll_while_moving_ = v; }
   // Cerere manuala I/O (apelabila din lambda)
   void request_io_state();
@@ -196,8 +199,18 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   uint8_t photocell_byte_{2};      // offset fata de inceputul payload-ului (DATA_OFFSET)
   uint8_t photocell_mask_{0x04};
   bool photocell_active_low_{false};
+  uint32_t last_overrun_check_{0};
+  bool photo_powered_{false};
+  binary_sensor::BinarySensor *remote_pressed_sensor_{nullptr};
+  text_sensor::TextSensor *remote_button_sensor_{nullptr};
+  uint32_t remote_press_time_{0};
+  bool photo_idle_obstructed_{false};
+  bool photo_event_active_{false};
+  uint32_t photo_event_time_{0};
+  uint32_t photo_pulse_until_{0};
   uint32_t io_poll_interval_{1000};          // cat poarta nu e inchisa
   uint32_t io_poll_interval_closed_{10000};  // cat poarta e inchisa
+  uint32_t io_poll_interval_open_{1000};     // cat poarta e oprita deschisa
   bool io_poll_while_moving_{false};         // Robus: implicit fara interogari in miscare
   uint32_t last_io_poll_{0};
   text_sensor::TextSensor *io_raw_sensor_{nullptr};
