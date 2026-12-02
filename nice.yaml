@@ -127,19 +127,14 @@ cover:
     open_duration: 20s            # Initial/fallback open time
     close_duration: 20s           # Initial/fallback close time
     position_report_interval: 1s  # Position update rate
-    # Fotocelula din registrul de diagnoza I/O al centralei (0xD1), identificata 27.11:
-    # octetul 4, bitul 0x08 = fascicul liber (PHW prin IBW pe BlueBUS). ON = obstacol.
-    # Cu poarta inchisa (standby) raporteaza mereu OFF.
-    photocell_byte: 4
-    photocell_mask: 0x08
+    # Fotocelula (PHW prin IBW pe BlueBUS), verificat 27.11-01.12:
+    #  - in miscare: din mesajul centralei 0x88 (intrerupt / eliberat), instant;
+    #  - cu poarta oprita deschisa: dedusa cand L2 porneste pre-flash-ul inainte de sfarsitul
+    #    pauzei (impuls de 2 s, cu ~5 s intarziere = "Asteptare dupa Foto").
+    # Registrul I/O 0xD1 NU arata fotocelula (octetul 4 = lampa / directie), ramane doar diagnoza.
     photocell_active_low: true
-    # Citeste fotocelula si in miscare (centrala raspunde la 0xD1 si cu motorul pornit):
-    # la 1 s cat poarta nu e inchisa (in miscare sau oprita deschisa), la 10 s cu poarta inchisa.
-    io_poll_while_moving: true
+    io_poll_while_moving: false
     io_poll_interval: 1s
-    # Cu poarta oprita deschisa centrala nu anunta fotocelula; o trecere pe jos dureaza
-    # sub 1 s, deci citim la 0,3 s (doar cat sta deschisa, ~30 s pe ciclu)
-    io_poll_interval_open: 300ms
     io_poll_interval_closed: 10s
     photocell:
       name: "Fotocelula Poarta"
@@ -172,17 +167,22 @@ button:
     on_press:
       - cover.close: nice_cover
 
+  # Pozitii partiale prin encoder (ESP-ul opreste poarta la tinta). Numele raman, ca entity_id sa nu se schimbe.
   - platform: template
     name: "Partial Open 1"
     icon: "mdi:gate-arrow-right"
     on_press:
-      - lambda: id(nice_cover).send_cmd(CMD_OPEN_PARTIAL_1);
+      - cover.control:
+          id: nice_cover
+          position: 75%
 
   - platform: template
     name: "Partial Open 2"
     icon: "mdi:gate-arrow-right"
     on_press:
-      - lambda: id(nice_cover).send_cmd(CMD_OPEN_PARTIAL_2);
+      - cover.control:
+          id: nice_cover
+          position: 25%
 
   - platform: template
     name: "Blocare Poarta"
