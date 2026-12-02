@@ -48,6 +48,24 @@ void BusT4Cover::setup() {
 
   // Load learned durations from flash
   load_learned_durations();
+  // Ultima pozitie salvata (poarta poate fi oprita la jumatate cand ESP-ul reporneste)
+  load_saved_position();
+
+  // Telecomanda: stare initiala in loc de "Unknown" (ultimul buton e pastrat in flash)
+  remote_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash("bus_t4_cover_remote"));
+  if (remote_pressed_sensor_ != nullptr) remote_pressed_sensor_->publish_state(false);
+  if (remote_button_sensor_ != nullptr) {
+    uint32_t v = 0;
+    if (remote_pref_.load(&v) && (v & 0xFF000000u) == 0x52000000u) {
+      last_remote_button_[0] = (v >> 8) & 0xFF;
+      last_remote_button_[1] = v & 0xFF;
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%02X.%02X", last_remote_button_[0], last_remote_button_[1]);
+      remote_button_sensor_->publish_state(buf);
+    } else {
+      remote_button_sensor_->publish_state("-");
+    }
+  }
 }
 
 void BusT4Cover::loop() {
@@ -80,6 +98,8 @@ void BusT4Cover::loop() {
     }
   }
 
+  save_position_if_needed(now);
+
   // Siguranta: daca eliberarea tastei nu ajunge, senzorul telecomenzii revine dupa 3 s
   if (remote_pressed_sensor_ != nullptr && remote_pressed_sensor_->state &&
       millis() - remote_press_time_ > 3000) {
@@ -90,12 +110,62 @@ void BusT4Cover::loop() {
   if (photo_event_active_ && photo_pulse_until_ != 0 && (int32_t) (millis() - photo_pulse_until_) >= 0) {
     photo_event_active_ = false;
     photo_pulse_until_ = 0;
-    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(photo_idle_obstructed_);
+    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(false);
   }
   if (photo_event_active_ && millis() - photo_event_time_ > 20000) {
     photo_event_active_ = false;
     ESP_LOGW(TAG, "Photocell event timed out without clear (20 s), resetting");
-    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(photo_idle_obstructed_);
+    if (photocell_sensor_ != nullptr) photocell_sensor_->publish_state(false);
+  }
+
+  // 0x88 fara inversare = poarta oprita (comanda STOP); centrala nu trimite alt mesaj de stare
+  if (photo_pending_time_ != 0 && now - photo_pending_time_ > 800) {
+    uint32_t t_stop = photo_pending_time_;
+    photo_pending_time_ = 0;
+    ESP_LOGI(TAG, "0x88 (0x%02X) without reversal: gate stopped", photo_pending_ctx_);
+    if (current_operation != cover::COVER_OPERATION_IDLE) {
+      bool was_opening = current_operation == cover::COVER_OPERATION_OPENING;
+      // Ultimul pachet de encoder e cu pana la 1 s inainte de oprire: extrapolam pana la momentul 0x88
+      if (has_encoder_ && encoder_speed_ > 0.0f && movement_start_time_ != 0 &&
+          (int32_t) (last_encoder_update_ - movement_start_time_) >= 0 &&
+          (int32_t) (t_stop - last_encoder_update_) >= 0 && t_stop - last_encoder_update_ < 1500) {
+        float dt = (t_stop - last_encoder_update_) / 1000.0f;
+        float p = encoder_position_ + (was_opening ? 1.0f : -1.0f) * encoder_speed_ * dt;
+        this->position = std::max(0.01f, std::min(0.99f, p));
+      }
+      // Pozitie partiala la deschidere cu L1 activ: centrala nu inchide singura dupa o oprire de pe bus,
+      // deci ESP-ul trimite INCHIDE dupa pauza (anulat de orice alta comanda sau miscare)
+      if (target_reported_ >= 0.0f && was_opening && get_config_value(0x80) == 1) {
+        int16_t pause_s = get_config_value(0x81);
+        if (pause_s <= 0) pause_s = 30;
+        partial_close_at_ = now + (uint32_t) pause_s * 1000;
+        if (partial_close_at_ == 0) partial_close_at_ = 1;
+        ESP_LOGI(TAG, "L1 on: closing from partial position in %d s", pause_s);
+      }
+      cancel_learning();
+      last_operation_ = current_operation;
+      current_operation = cover::COVER_OPERATION_IDLE;
+      target_position_ = -1.0f;
+      movement_start_time_ = 0;
+      ESP_LOGI(TAG, "Stopped at %.0f%% (encoder %d)", this->position * 100, pos_current_);
+      if (target_reported_ >= 0.0f) {
+        ESP_LOGI(TAG, "Partial target %.0f%% -> stopped at %.1f%%", target_reported_ * 100, this->position * 100);
+        target_reported_ = -1.0f;
+      }
+      publish_state_if_changed();
+    }
+    request_status_confirmation();
+  }
+
+  // Encoderul trimite pozitia la ~1 s cat motorul merge; daca tace > 2,5 s, motorul s-a oprit
+  // fara mesaj de stare -> cerem starea (la cel mult 3 s)
+  if (init_ok_ && current_operation != cover::COVER_OPERATION_IDLE && has_encoder_ && movement_start_time_ > 0 &&
+      last_encoder_update_ != 0 && (int32_t) (last_encoder_update_ - movement_start_time_) >= 0 &&
+      now - last_encoder_update_ > 2500 && now - last_overrun_check_ >= 3000) {
+    last_overrun_check_ = now;
+    ESP_LOGW(TAG, "No encoder update for %u ms while moving; requesting status",
+             (unsigned) (now - last_encoder_update_));
+    request_status_confirmation();
   }
 
   // Travel overrun watchdog: daca mesajul de sfarsit de cursa s-a pierdut, cover-ul ramane
@@ -141,17 +211,24 @@ void BusT4Cover::loop() {
   // Time-based position tracking during movement
   if (movement_start_time_ > 0 && current_operation != cover::COVER_OPERATION_IDLE) {
     uint32_t elapsed = now - movement_start_time_;
-    float new_position = position_at_start_;
+    float base = position_at_start_;
+    // Daca encoderul a raportat in miscarea curenta, extrapolam de la ultima pozitie reala
+    // (evita un salt inapoi la estimarea pe timp daca se pierde un pachet 0x40)
+    if (has_encoder_ && last_encoder_update_ != 0 && (int32_t) (last_encoder_update_ - movement_start_time_) >= 0) {
+      elapsed = now - last_encoder_update_;
+      base = encoder_position_;
+    }
+    float new_position = base;
 
     if (current_operation == cover::COVER_OPERATION_OPENING) {
       // Opening: position increases from start position toward 1.0
       float travel = (float)elapsed / (float)open_duration_;
-      new_position = position_at_start_ + travel;
+      new_position = base + travel;
       if (new_position > 1.0f) new_position = 1.0f;
     } else if (current_operation == cover::COVER_OPERATION_CLOSING) {
       // Closing: position decreases from start position toward 0.0
       float travel = (float)elapsed / (float)close_duration_;
-      new_position = position_at_start_ - travel;
+      new_position = base - travel;
       if (new_position < 0.0f) new_position = 0.0f;
     }
 
@@ -182,22 +259,54 @@ void BusT4Cover::loop() {
       }
     }
 
-    // Check if we've reached target position (always check, don't rate-limit)
+    // Pozitie partiala: encoderul vine doar la 1 s, deci estimam pozitia acum (viteza masurata din
+    // encoder) plus TARGET_STOP_LEAD_MS cat dureaza comanda + franarea, si oprim cand estimarea atinge tinta
     if (target_position_ >= 0.0f) {
-      bool target_reached = false;
-      if (current_operation == cover::COVER_OPERATION_OPENING && this->position >= target_position_) {
-        target_reached = true;
-      } else if (current_operation == cover::COVER_OPERATION_CLOSING && this->position <= target_position_) {
-        target_reached = true;
+      bool opening = current_operation == cover::COVER_OPERATION_OPENING;
+      float est;
+      bool enc_now = has_encoder_ && last_encoder_update_ != 0 &&
+                     (int32_t) (last_encoder_update_ - movement_start_time_) >= 0 && encoder_speed_ > 0.0f;
+      if (enc_now) {
+        float dt = (now - last_encoder_update_ + TARGET_STOP_LEAD_MS) / 1000.0f;
+        est = encoder_position_ + (opening ? 1.0f : -1.0f) * encoder_speed_ * dt;
+      } else {
+        uint32_t dur = opening ? open_duration_ : close_duration_;
+        est = new_position + (opening ? 1.0f : -1.0f) * (float) TARGET_STOP_LEAD_MS / (float) dur;
       }
-
-      if (target_reached) {
-        ESP_LOGI(TAG, "Target position %.0f%% reached, stopping", target_position_ * 100);
-        send_cmd(CMD_STOP);
-        target_position_ = -1.0f;
+      if ((opening && est >= target_position_) || (!opening && est <= target_position_)) {
+        stop_at_target_(opening, est);
       }
     }
   }
+
+  // Inchidere automata dupa pozitie partiala (vezi mai sus)
+  if (partial_close_at_ != 0) {
+    if (current_operation != cover::COVER_OPERATION_IDLE) {
+      partial_close_at_ = 0;  // poarta a pornit din alt motiv
+    } else if ((int32_t) (now - partial_close_at_) >= 0) {
+      partial_close_at_ = 0;
+      ESP_LOGI(TAG, "Partial-open pause elapsed: closing");
+      send_cmd(CMD_CLOSE);
+    }
+  }
+
+  // Tinta partiala ramasa fara miscare (comanda ignorata de centrala) -> renuntam dupa 10 s
+  if (target_position_ >= 0.0f && current_operation == cover::COVER_OPERATION_IDLE &&
+      now - target_set_time_ > 10000) {
+    ESP_LOGW(TAG, "Target %.0f%% dropped: gate did not start moving", target_position_ * 100);
+    target_position_ = -1.0f;
+  }
+}
+
+// La deschidere oprim cu Pas-cu-Pas (SBS), ca la telecomanda: centrala raporteaza "partial deschisa"
+// (0x10), iar L1 inchide poarta dupa pauza. La inchidere folosim STOP (SBS ar putea redeschide).
+void BusT4Cover::stop_at_target_(bool opening, float estimated) {
+  ESP_LOGI(TAG, "Target %.0f%%: stopping at estimated %.1f%% (encoder %d, speed %.1f%%/s) with %s",
+           target_position_ * 100, estimated * 100, pos_current_, encoder_speed_ * 100,
+           opening ? "SBS" : "STOP");
+  target_reported_ = target_position_;
+  target_position_ = -1.0f;
+  send_cmd(opening ? CMD_STEP : CMD_STOP);
 }
 
 void BusT4Cover::dump_config() {
@@ -240,6 +349,8 @@ void BusT4Cover::dump_config() {
     // Position tracking mode
     if (has_encoder_) {
       ESP_LOGCONFIG(TAG, "  Position source: Encoder (primary)");
+    } else if (is_robus_) {
+      ESP_LOGCONFIG(TAG, "  Position source: Encoder broadcasts (0x40) while moving, time-based fallback");
     } else {
       ESP_LOGCONFIG(TAG, "  Position source: Time-based estimation");
     }
@@ -258,7 +369,9 @@ void BusT4Cover::dump_config() {
 }
 
 void BusT4Cover::control(const cover::CoverCall &call) {
+  partial_close_at_ = 0;  // orice comanda din HA anuleaza inchiderea programata
   if (call.get_stop()) {
+    target_position_ = -1.0f;
     ESP_LOGD(TAG, "Stopping cover");
     send_cmd(CMD_STOP);
     return;
@@ -267,6 +380,7 @@ void BusT4Cover::control(const cover::CoverCall &call) {
   if (call.get_position().has_value()) {
     float pos = *call.get_position();
 
+    if (pos == cover::COVER_OPEN || pos == cover::COVER_CLOSED) target_position_ = -1.0f;
     if (pos == cover::COVER_OPEN) {
       if (current_operation != cover::COVER_OPERATION_OPENING) {
         ESP_LOGD(TAG, "Opening cover");
@@ -278,9 +392,13 @@ void BusT4Cover::control(const cover::CoverCall &call) {
         send_cmd(CMD_CLOSE);
       }
     } else {
-      // Partial position requested - calculate target encoder position
-      // For now, we just open/close based on direction
+      // Pozitie partiala: pornim in directia potrivita, iar loop() opreste poarta la tinta
+      if (std::fabs(pos - this->position) < 0.03f && current_operation == cover::COVER_OPERATION_IDLE) {
+        ESP_LOGI(TAG, "Already at %.0f%% (target %.0f%%), nothing to do", this->position * 100, pos * 100);
+        return;
+      }
       target_position_ = pos;
+      target_set_time_ = millis();
       if (pos > this->position) {
         if (current_operation != cover::COVER_OPERATION_OPENING) {
           ESP_LOGD(TAG, "Opening cover to %.0f%%", pos * 100);
@@ -314,10 +432,17 @@ void BusT4Cover::on_packet(const T4Packet &packet) {
     ESP_LOGI(TAG, "Remote %s (button 0x%02X, data 0x%02X)", pressed ? "PRESSED" : "released", button, extra);
     if (pressed) {
       remote_press_time_ = millis();
+      partial_close_at_ = 0;  // telecomanda are prioritate fata de inchiderea programata
       if (remote_button_sensor_ != nullptr) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%02X.%02X", button, extra);
         remote_button_sensor_->publish_state(buf);
+        if (button != last_remote_button_[0] || extra != last_remote_button_[1]) {
+          last_remote_button_[0] = button;
+          last_remote_button_[1] = extra;
+          uint32_t v = 0x52000000u | (button << 8) | extra;  // 'R' = valid
+          remote_pref_.save(&v);
+        }
       }
     }
     if (remote_pressed_sensor_ != nullptr) remote_pressed_sensor_->publish_state(pressed);
@@ -361,45 +486,111 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
   // DEP payload starts at data[9]
   const uint8_t DEP_DATA_OFFSET = 9;
 
+  // Robus (verificat 27.11-02.12): in miscare centrala trimite la ~1 s pozitia reala din encoder:
+  //   04.40.DD.HH.LL  DD = 0x02 deschidere / 0x03 inchidere, HHLL = encoder (0 inchis .. ~4550 deschis).
+  // Continua corect si dupa inversare; nu vine cu poarta oprita.
+  if (command == 0x40 && device == 0x04 && packet.size >= 12) {
+    uint8_t dir = packet.data[DEP_DATA_OFFSET];
+    uint16_t enc = (packet.data[DEP_DATA_OFFSET + 1] << 8) | packet.data[DEP_DATA_OFFSET + 2];
+    if ((dir == 0x02 || dir == 0x03) && enc <= pos_max_ + 200) {
+      if (current_operation == cover::COVER_OPERATION_IDLE) {
+        // Mesajul de pornire (0x83/0x84) s-a pierdut: preluam directia din encoder
+        current_operation = (dir == 0x02) ? cover::COVER_OPERATION_OPENING : cover::COVER_OPERATION_CLOSING;
+        if (movement_start_time_ == 0) {
+          movement_start_time_ = millis();
+          position_at_start_ = this->position;
+        }
+        ESP_LOGW(TAG, "Movement detected from encoder (%s) without start message",
+                 dir == 0x02 ? "opening" : "closing");
+      }
+      update_position(enc);
+      publish_state_if_changed();
+    }
+    return;
+  }
+
   // Check for RUN command responses (command byte may have 0x80 subtracted)
   if (command == RUN || command == (RUN - 0x80) || command == OP_STOP || command == OP_OPEN || command == OP_CLOSE) {
     uint8_t status = packet.data[DEP_DATA_OFFSET];
 
     ESP_LOGD(TAG, "RUN/Command response: status=0x%02X", status);
 
-    // Robus + PHW/IBW (verificat pe 7 treceri, 01.12): centrala trimite 0x88 la interventia
-    // fotocelulei; octetul urmator = contextul miscarii:
-    //   0x0A (in inchidere) = fascicul INTRERUPT, urmat imediat de inversare (0x83);
-    //   0x00 (in deschidere / deschisa) = fascicul ELIBERAT. Trecerile din timpul deschiderii
-    //   apar doar ca 0x00 (fara intrerupere), deci le aratam ca impuls scurt.
-    // Inchiderea (0x84) sau pre-flash-ul (0x85) inseamna ca fasciculul e liber.
+    // Robus + PHW/IBW (verificat pe 9 treceri, 01.12): centrala trimite 0x88 la interventia
+    // fotocelulei in miscare; octetul urmator:
+    //   != 0x00 (0x0A, 0x19 vazute in inchidere) = fascicul INTRERUPT, urmat de inversare (0x83);
+    //   0x00 = fascicul ELIBERAT (sau trecere in deschidere, singurul mesaj -> impuls scurt).
+    // Eliberarea nu vine mereu, deci INTRERUPT tine max 3 s daca nu vine CLEAR.
+    // Cu poarta oprita deschisa centrala nu trimite nimic; o trecere se vede doar indirect: L2
+    // porneste pre-flash-ul (0x85) mult inainte de sfarsitul pauzei -> impuls "dedus".
+    // 0x88 cu context != 0 apare si la o comanda STOP (verificat 02.12: STOP din HA -> 0x88/0x19, fara
+    // alt mesaj de stare, motorul se opreste). Diferenta: la fotocelula urmeaza IMEDIAT inversarea
+    // (0x83/0x84 in ~50 ms). Deci asteptam: inversare in 800 ms = fotocelula, altfel = oprire.
+    if (status == 0x88 && packet.data[DEP_DATA_OFFSET + 1] != 0x00) {
+      photo_pending_ctx_ = packet.data[DEP_DATA_OFFSET + 1];
+      photo_pending_time_ = millis();
+      if (photo_pending_time_ == 0) photo_pending_time_ = 1;
+      ESP_LOGD(TAG, "0x88 (0x%02X): waiting for reversal (photocell) or nothing (stop)", photo_pending_ctx_);
+    } else if (photo_pending_time_ != 0 && (status == STA_OPENING_ALT || status == STA_CLOSING_ALT)) {
+      ESP_LOGI(TAG, "Photocell 0x88 (0x%02X): INTERRUPTED (reversal 0x%02X after %u ms)", photo_pending_ctx_, status,
+               (unsigned) (millis() - photo_pending_time_));
+      photo_pending_time_ = 0;
+      if (photocell_active_low_ && photocell_sensor_ != nullptr) {
+        photo_event_active_ = true;
+        photo_event_time_ = millis();
+        photo_pulse_until_ = photo_event_time_ + 3000;
+        photo_seen_this_cycle_ = true;
+        photocell_sensor_->publish_state(true);
+      }
+    }
     if (photocell_active_low_ && photocell_sensor_ != nullptr) {
+      uint32_t t = millis();
       if (status == 0x88) {
         uint8_t ctx = packet.data[DEP_DATA_OFFSET + 1];
-        photo_event_time_ = millis();
-        if (ctx == 0x0A) {
-          photo_event_active_ = true;
-          photo_pulse_until_ = 0;
-          ESP_LOGI(TAG, "Photocell 0x88: INTERRUPTED (during closing)");
+        photo_event_time_ = t;
+        if (ctx != 0x00) {
+          // decis mai sus / in loop (fotocelula daca urmeaza inversarea, altfel oprire)
         } else if (photo_event_active_) {
+          photo_seen_this_cycle_ = true;
           photo_event_active_ = false;
+          photo_pulse_until_ = 0;
           ESP_LOGI(TAG, "Photocell 0x88: CLEAR");
         } else {
+          photo_seen_this_cycle_ = true;
           photo_event_active_ = true;
-          photo_pulse_until_ = millis() + 1500;
+          photo_pulse_until_ = t + 1500;
           ESP_LOGI(TAG, "Photocell 0x88: passage during opening (pulse)");
         }
-        photocell_sensor_->publish_state(photo_event_active_ || photo_idle_obstructed_);
-      } else if ((status == 0x84 || status == 0x85) && photo_event_active_) {
+        if (ctx == 0x00) photocell_sensor_->publish_state(photo_event_active_);
+      } else if (status == 0x85 && !photo_event_active_ && open_since_ != 0 && !photo_seen_this_cycle_) {
+        int16_t pause_s = get_config_value(0x81);
+        uint32_t open_for = t - open_since_;
+        if (pause_s > 8 && open_for + 4000 < (uint32_t) pause_s * 1000) {
+          photo_event_active_ = true;
+          photo_event_time_ = t;
+          photo_pulse_until_ = t + 2000;
+          ESP_LOGI(TAG, "Photocell: passage while open inferred (pre-flash after %.1fs, pause %ds)",
+                   open_for / 1000.0f, pause_s);
+          photocell_sensor_->publish_state(true);
+        }
+      } else if ((status == 0x84 || status == 0x85) && photo_event_active_ && photo_pulse_until_ == 0) {
         photo_event_active_ = false;
-        photo_pulse_until_ = 0;
         ESP_LOGI(TAG, "Photocell: CLEAR (controller status 0x%02X)", status);
-        photocell_sensor_->publish_state(photo_idle_obstructed_);
+        photocell_sensor_->publish_state(false);
       }
+    }
+    if (status == STA_OPENED || status == STA_CLOSED) {
+      position_known_ = true;
+      position_restored_ = false;
+    }
+    if (status == STA_OPENED) {
+      open_since_ = millis();
+    } else if (status != 0x85 && status != 0x88) {
+      open_since_ = 0;  // orice miscare sau inchidere anuleaza "deschisa de la"
     }
     if (status == STA_CLOSED) {
       photo_event_active_ = false;
       photo_pulse_until_ = 0;
+      photo_seen_this_cycle_ = false;
     }
 
     // Parse operation status
@@ -473,8 +664,10 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
         target_position_ = -1.0f;
         movement_start_time_ = 0;
         // Don't trust time-based position at endpoints - it may have "completed" falsely
-        // Clamp to mid-range until confirmation
-        if (this->position <= 0.02f) {
+        // Clamp to mid-range until confirmation (not needed with recent real encoder data)
+        if (has_encoder_ && millis() - last_encoder_update_ < 3000) {
+          ESP_LOGI(TAG, "Stopped at encoder position %d (%.0f%%)", pos_current_, this->position * 100);
+        } else if (this->position <= 0.02f) {
           this->position = 0.05f;  // Show as slightly open until confirmed
           ESP_LOGD(TAG, "Position clamped from 0%% to 5%% pending confirmation");
         } else if (this->position >= 0.98f) {
@@ -492,8 +685,10 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
         current_operation = cover::COVER_OPERATION_IDLE;
         target_position_ = -1.0f;
         movement_start_time_ = 0;
-        // Don't trust time-based position at endpoints
-        if (this->position <= 0.02f) {
+        // Don't trust time-based position at endpoints (unless the encoder reported recently)
+        if (has_encoder_ && millis() - last_encoder_update_ < 3000) {
+          // real position already known
+        } else if (this->position <= 0.02f) {
           this->position = 0.05f;
         } else if (this->position >= 0.98f) {
           this->position = 0.95f;
@@ -504,6 +699,11 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
 
       case STA_PART_OPENED:
         ESP_LOGI(TAG, "Gate partially open");
+        if (target_reported_ >= 0.0f) {
+          ESP_LOGI(TAG, "Partial target %.0f%% -> stopped at %.1f%% (encoder %d)", target_reported_ * 100,
+                   this->position * 100, pos_current_);
+          target_reported_ = -1.0f;
+        }
         cancel_learning();  // Partial movement, can't learn
         current_operation = cover::COVER_OPERATION_IDLE;
         target_position_ = -1.0f;
@@ -663,6 +863,8 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         case STA_OPENED:
           current_operation = cover::COVER_OPERATION_IDLE;
           this->position = cover::COVER_OPEN;
+          position_known_ = true;
+          position_restored_ = false;
           if (awaiting_confirmation_) {
             ESP_LOGI(TAG, "Confirmed: gate is fully open");
           }
@@ -670,6 +872,8 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         case STA_CLOSED:
           current_operation = cover::COVER_OPERATION_IDLE;
           this->position = cover::COVER_CLOSED;
+          position_known_ = true;
+          position_restored_ = false;
           if (awaiting_confirmation_) {
             ESP_LOGI(TAG, "Confirmed: gate is fully closed");
           }
@@ -683,11 +887,31 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         case STA_STOPPED:
         case STA_UNKNOWN:
         case STA_PART_OPENED:
+          if (current_operation != cover::COVER_OPERATION_IDLE) {
+            cancel_learning();
+            last_operation_ = current_operation;
+            movement_start_time_ = 0;
+            target_position_ = -1.0f;
+          }
           current_operation = cover::COVER_OPERATION_IDLE;
+          if (position_restored_) {
+            // Dupa repornire: centrala spune "oprita la mijloc" -> pozitia din flash e valabila,
+            // dar nu poate fi un capat de cursa (altfel ar fi raportat deschis/inchis)
+            if (this->position <= 0.02f) this->position = 0.05f;
+            else if (this->position >= 0.98f) this->position = 0.95f;
+            ESP_LOGI(TAG, "Gate stopped mid-travel; using saved position %.0f%% (encoder %d)",
+                     this->position * 100, pos_current_);
+            position_restored_ = false;
+            position_known_ = true;
+          }
           if (awaiting_confirmation_) {
             // Gate stopped mid-movement - position is uncertain
             // Keep the time-based estimate but log it
-            ESP_LOGW(TAG, "Gate stopped at unknown position (estimated %.0f%%)", this->position * 100);
+            if (has_encoder_ && millis() - last_encoder_update_ < 3000) {
+              ESP_LOGI(TAG, "Gate stopped at encoder position %d (%.0f%%)", pos_current_, this->position * 100);
+            } else {
+              ESP_LOGW(TAG, "Gate stopped at unknown position (estimated %.0f%%)", this->position * 100);
+            }
           }
           break;
       }
@@ -781,20 +1005,9 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         uint8_t pb = packet.data[DATA_OFFSET + photocell_byte_];
         bool photo = (pb & photocell_mask_) != 0;
         if (photocell_active_low_) {
-          // Robus + PHW/IBW (27-28.11): octetul 4, bitul 0x08.
-          //  - poarta oprita deschisa: 1 = fascicul liber, 0 = intrerupt (confirmat: 2 treceri,
-          //    fiecare urmata de inchiderea L2 dupa ~2-3 s);
-          //  - in miscare bitul clipeste ~1 Hz fara obstacol (iesire lampa/SCA), deci NU e fotocelula;
-          //  - poarta inchisa: standby, bitul lipseste.
-          // Raportam obstacol doar cu poarta oprita si deschisa (nu inchisa).
-          bool valid = current_operation == cover::COVER_OPERATION_IDLE && this->position > 0.02f;
-          if (!valid) {
-            photo_powered_ = false;
-          } else if (photo) {
-            photo_powered_ = true;
-          }
-          photo_idle_obstructed_ = valid && photo_powered_ && !photo;
-          photo = photo_idle_obstructed_ || photo_event_active_;
+          // Robus: octetul 4 din 0xD1 NU e fotocelula (0x04/0x08 clipesc cu lampa in miscare si in
+          // pre-flash, verificat 01.12 la citire 0,3 s). Starea vine doar din 0x88 / pre-flash dedus.
+          photo = photo_event_active_;
         }
         photocell_sensor_->publish_state(photo);
       }
@@ -1118,11 +1331,23 @@ void BusT4Cover::request_config(uint8_t reg) {
 }
 
 void BusT4Cover::update_position(uint16_t encoder_pos) {
+  // Viteza reala (fractie de cursa pe secunda) din doua pachete consecutive ale aceleiasi miscari
+  uint32_t t_enc = millis();
+  if (has_encoder_ && last_encoder_update_ != 0 && t_enc - last_encoder_update_ < 2000 &&
+      movement_start_time_ != 0 && (int32_t) (last_encoder_update_ - movement_start_time_) >= 0 &&
+      pos_max_ > pos_min_) {
+    float d = std::fabs((float) encoder_pos - (float) pos_current_) / (float) (pos_max_ - pos_min_);
+    encoder_speed_ = d / ((t_enc - last_encoder_update_) / 1000.0f);
+  } else {
+    encoder_speed_ = 0.0f;
+  }
   pos_current_ = encoder_pos;
 
   // Mark that we have encoder support and update timestamp
   has_encoder_ = true;
-  last_encoder_update_ = millis();
+  last_encoder_update_ = t_enc;
+  position_known_ = true;
+  position_restored_ = false;
 
   // Convert encoder position to percentage
   if (pos_max_ > pos_min_) {
@@ -1135,33 +1360,16 @@ void BusT4Cover::update_position(uint16_t encoder_pos) {
     }
 
     this->position = pos;
+    encoder_position_ = pos;
     ESP_LOGD(TAG, "Encoder position: %d -> %.1f%%", encoder_pos, pos * 100);
-  }
-
-  // Check if we've reached target position
-  if (target_position_ >= 0.0f) {
-    bool reached = false;
-    if (current_operation == cover::COVER_OPERATION_OPENING && this->position >= target_position_) {
-      reached = true;
-    } else if (current_operation == cover::COVER_OPERATION_CLOSING && this->position <= target_position_) {
-      reached = true;
-    }
-
-    if (reached) {
-      ESP_LOGI(TAG, "Reached target position, stopping");
-      send_cmd(CMD_STOP);
-      target_position_ = -1.0f;
-    }
   }
 
   publish_state_if_changed();
 }
 
 void BusT4Cover::publish_state_if_changed() {
-  // Reset target position when idle
-  if (current_operation == cover::COVER_OPERATION_IDLE) {
-    target_position_ = -1.0f;
-  }
+  // Tinta partiala NU se sterge aici: intre comanda si pornire (pre-flash ~3 s) poarta e inca IDLE.
+  // Se sterge la oprire / capat de cursa / timeout (loop).
 
   // Only publish if something changed
   if (last_published_op_ != current_operation || last_published_pos_ != this->position) {
@@ -1286,6 +1494,49 @@ void BusT4Cover::save_learned_durations() {
              open_duration_ / 1000.0f, close_duration_ / 1000.0f);
   } else {
     ESP_LOGW(TAG, "Failed to save learned durations to flash");
+  }
+}
+
+void BusT4Cover::load_saved_position() {
+  pos_pref_ = global_preferences->make_preference<SavedPosition>(fnv1_hash("bus_t4_cover_position"));
+  SavedPosition data;
+  if (pos_pref_.load(&data) && data.magic == POSITION_MAGIC && data.position >= 0.0f && data.position <= 1.0f) {
+    this->position = data.position;
+    pos_current_ = data.encoder;
+    saved_position_ = data.position;
+    position_restored_ = true;
+    ESP_LOGI(TAG, "Restored last position from flash: %.0f%% (encoder %d), waiting for control unit status",
+             data.position * 100, data.encoder);
+  } else {
+    ESP_LOGD(TAG, "No saved position in flash");
+  }
+}
+
+// Salveaza pozitia in flash cand poarta sta (dupa 2 s de repaus) si s-a schimbat fata de ultima salvare.
+// Doar daca pozitia e confirmata, ca valoarea implicita de la pornire sa nu suprascrie una buna.
+// Scrieri: ~2 pe ciclu de poarta, deci uzura flash-ului e neglijabila.
+void BusT4Cover::save_position_if_needed(uint32_t now) {
+  if (current_operation != cover::COVER_OPERATION_IDLE) {
+    idle_since_ = 0;
+    return;
+  }
+  if (idle_since_ == 0) {
+    idle_since_ = now;
+    return;
+  }
+  if (!position_known_ || now - idle_since_ < 2000) return;
+  if (saved_position_ >= 0.0f && std::fabs(this->position - saved_position_) < 0.005f) return;
+
+  SavedPosition data;
+  data.position = this->position;
+  data.encoder = pos_current_;
+  data.magic = POSITION_MAGIC;
+  saved_position_ = this->position;  // nu reincercam in bucla chiar daca scrierea esueaza
+  if (pos_pref_.save(&data)) {
+    global_preferences->sync();  // scrie imediat (altfel ESPHome amana pana la 1 min)
+    ESP_LOGI(TAG, "Saved position to flash: %.0f%% (encoder %d)", data.position * 100, data.encoder);
+  } else {
+    ESP_LOGW(TAG, "Failed to save position to flash");
   }
 }
 

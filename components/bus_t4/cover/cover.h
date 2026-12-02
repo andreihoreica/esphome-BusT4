@@ -31,6 +31,15 @@ struct LearnedDurations {
   bool valid;  // Set to true after first successful learning
 };
 
+// Ultima pozitie cunoscuta, salvata in flash la fiecare oprire (restaurata dupa repornirea ESP-ului)
+struct SavedPosition {
+  float position;     // 0..1
+  uint16_t encoder;   // valoarea bruta din encoder (0 daca nu era cunoscuta)
+  uint32_t magic;     // POSITION_MAGIC = date valide
+};
+static constexpr uint32_t TARGET_STOP_LEAD_MS = 600;  // comanda -> oprire ~0,6 s (masurat 02.12: 0x88 la +0,6 s)
+static constexpr uint32_t POSITION_MAGIC = 0x504F5331;  // "POS1"
+
 // Known product identifiers for device-specific handling
 // Products starting with WLA = Walky (uses 1-byte position)
 static const std::string PRODUCT_WALKY = "WLA";
@@ -144,6 +153,7 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   uint16_t pos_max_{2048};    // Encoder position for fully open
   uint16_t pos_min_{0};       // Encoder position for fully closed
   uint16_t pos_current_{0};   // Current encoder position
+  float encoder_position_{0.0f};  // Last encoder position as 0..1
 
   // Motor type
   T4MotorType motor_type_{MOTOR_SLIDING};
@@ -164,6 +174,19 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   bool learning_close_{false};           // Currently learning close duration
   uint32_t learning_start_time_{0};      // When learning movement started
   ESPPreferenceObject pref_;             // Preference storage for learned values
+  ESPPreferenceObject pos_pref_;         // Preference storage for the last position
+  bool position_known_{false};           // pozitia a fost confirmata (capat de cursa / encoder / restaurare)
+  bool position_restored_{false};        // pozitia vine din flash, inca neconfirmata de centrala
+  float saved_position_{-1.0f};          // ultima valoare scrisa in flash
+  uint32_t idle_since_{0};
+  float encoder_speed_{0.0f};            // viteza masurata din encoder (fractie de cursa / s)
+  uint32_t target_set_time_{0};
+  uint32_t partial_close_at_{0};         // cand inchide ESP-ul dupa o pozitie partiala (0 = nu)          // cand s-a cerut pozitia partiala
+  float target_reported_{-1.0f};         // ultima tinta la care s-a oprit (pentru log)
+  ESPPreferenceObject remote_pref_;      // ultimul buton de telecomanda
+  uint8_t last_remote_button_[2]{0, 0};
+  uint8_t photo_pending_ctx_{0};         // context 0x88 in asteptare (fotocelula vs oprire)
+  uint32_t photo_pending_time_{0};       // momentul 0x88 (0 = nimic in asteptare)               // momentul in care poarta a devenit IDLE
 
   // Timing
   uint32_t last_position_update_{0};
@@ -188,6 +211,9 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   void cancel_learning();
   void save_learned_durations();
   void load_learned_durations();
+  void load_saved_position();
+  void save_position_if_needed(uint32_t now);
+  void stop_at_target_(bool opening, float estimated);
 
   // Request status confirmation after unexpected stop
   void request_status_confirmation();
@@ -208,6 +234,8 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   bool photo_event_active_{false};
   uint32_t photo_event_time_{0};
   uint32_t photo_pulse_until_{0};
+  uint32_t open_since_{0};
+  bool photo_seen_this_cycle_{false};
   uint32_t io_poll_interval_{1000};          // cat poarta nu e inchisa
   uint32_t io_poll_interval_closed_{10000};  // cat poarta e inchisa
   uint32_t io_poll_interval_open_{1000};     // cat poarta e oprita deschisa
